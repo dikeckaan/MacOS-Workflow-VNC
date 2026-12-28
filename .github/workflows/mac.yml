@@ -7,7 +7,7 @@ defaults:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
     - uses: actions/checkout@v2
     - name: Setting the environment up.
