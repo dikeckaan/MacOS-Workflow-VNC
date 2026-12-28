@@ -1,22 +1,110 @@
 name: mac
-on: 
+
+on:
   workflow_dispatch:
-defaults:
-  run:
-    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-mac-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-26
+    # Intel macOS avoids the ARM64 runner pool that has been returning capacity errors.
+    # This is a genuine GitHub-hosted macOS machine, not a Linux/macOS lookalike.
+    runs-on: macos-15-intel
+    timeout-minutes: 350
+
+    defaults:
+      run:
+        shell: bash
+
     steps:
-    - uses: actions/checkout@v2
-    - name: Setting the environment up.
-      env:
-        NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
-        VNC_USER_PASSWORD: ${{ secrets.VNC_USER_PASSWORD }}
-        VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
-      run: source configure.sh "$VNC_USER_PASSWORD" "$VNC_PASSWORD" "$NGROK_AUTH_TOKEN"
-    - name: ngrok is now listening to VNC connections on...
-      run: curl --silent http://127.0.0.1:4040/api/tunnels | jq '.tunnels[0].public_url'
-    - name: Setup tmate session
-      uses: mxschmitt/action-tmate@v2
+      - name: Check required secrets
+        env:
+          NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
+          VNC_USER_PASSWORD: ${{ secrets.VNC_USER_PASSWORD }}
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          GATEWAY_PASSWORD: ${{ secrets.GATEWAY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in NGROK_AUTH_TOKEN VNC_USER_PASSWORD VNC_PASSWORD GATEWAY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing repository secret: $name"
+              exit 1
+            fi
+          done
+          if [[ "${#GATEWAY_PASSWORD}" -lt 16 ]]; then
+            echo "::error::GATEWAY_PASSWORD must be at least 16 characters."
+            exit 1
+          fi
+
+      - name: Configure genuine macOS desktop
+        env:
+          VNC_USER_PASSWORD: ${{ secrets.VNC_USER_PASSWORD }}
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x ./configure.sh
+          ./configure.sh
+
+      - name: Install browser desktop gateway
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.5.0 https://github.com/novnc/noVNC.git "$RUNNER_TEMP/noVNC"
+          git clone --depth 1 --branch v0.12.0 https://github.com/novnc/websockify.git "$RUNNER_TEMP/noVNC/utils/websockify"
+          "$RUNNER_TEMP/noVNC/utils/novnc_proxy" --listen 6080 --vnc localhost:5900 > "$RUNNER_TEMP/novnc.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/novnc.pid"
+          for i in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:6080/vnc.html >/dev/null; then
+              echo "noVNC browser gateway is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::noVNC did not start. See runner diagnostics."
+          cat "$RUNNER_TEMP/novnc.log"
+          exit 1
+
+      - name: Start authenticated HTTPS tunnel
+        env:
+          NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
+          GATEWAY_PASSWORD: ${{ secrets.GATEWAY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          brew install ngrok/ngrok/ngrok
+          ngrok config add-authtoken "$NGROK_AUTH_TOKEN"
+          ngrok http 6080 --basic-auth="macdesk:$GATEWAY_PASSWORD" --log=stdout > "$RUNNER_TEMP/ngrok.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/ngrok.pid"
+          for i in {1..45}; do
+            URL="$(curl --fail --silent http://127.0.0.1:4040/api/tunnels | jq -r '.tunnels[] | select(.proto == "https") | .public_url' | head -n 1 || true)"
+            if [[ -n "$URL" && "$URL" != "null" ]]; then
+              {
+                echo "## Your genuine macOS desktop"
+                echo
+                echo "Open this protected HTTPS address in Safari on your iPad:"
+                echo
+                echo "$URL/vnc.html"
+                echo
+                echo "HTTP basic-auth username: `macdesk`"
+                echo "HTTP basic-auth password: the repository secret `GATEWAY_PASSWORD`"
+                echo
+                echo "Then enter the VNC password from your `VNC_PASSWORD` secret when noVNC asks."
+                echo
+                echo "This is a temporary GitHub-hosted macOS 15 Intel session. It stops automatically when the workflow ends."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "Authenticated HTTPS desktop gateway is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::ngrok did not provide an HTTPS tunnel. Check the ngrok account and token."
+          tail -n 80 "$RUNNER_TEMP/ngrok.log"
+          exit 1
+
+      - name: Keep macOS desktop available
+        run: |
+          echo "macOS desktop is available. Cancel this workflow when finished."
+          sleep 20400
