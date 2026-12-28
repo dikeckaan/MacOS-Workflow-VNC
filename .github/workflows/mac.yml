@@ -22,6 +22,9 @@ jobs:
         shell: bash
 
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
       - name: Check required secrets
         env:
           NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
